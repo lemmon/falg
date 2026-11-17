@@ -10,7 +10,7 @@ import re
 from importlib import resources
 from pathlib import Path
 
-from . import fal
+from . import endpoint, fal
 from .fal import as_url
 
 # --------------------------------------------------------------------------- registry
@@ -77,6 +77,9 @@ def size_args(spec: dict, aspect: str | None, source_size: tuple[int, int] | Non
         w, h = int(math.sqrt(px * r) // m * m), int(math.sqrt(px / r) // m * m)
         return {spec.get("size_param", "image_size"): {"width": w, "height": h}}
     if mode == "aspect":
+        allowed = spec.get("aspects")  # set for endpoints read from a schema
+        if aspect and allowed and aspect not in allowed:
+            raise ValueError(f"aspect {aspect} not available; choose from {', '.join(allowed)}")
         return {"aspect_ratio": aspect} if aspect else {}
     if mode == "enum":
         enum = spec.get("enum_map", {})
@@ -94,7 +97,10 @@ def build_args(spec: dict, prompt: str, count: int, aspect: str | None,
     args.update(size_args(spec, aspect, source_size))
     args.update(spec.get("params", {}))
     if images:
-        args[spec.get("image_param", "image_urls")] = images
+        if spec.get("single_image") and len(images) > 1:
+            raise ValueError(f"{spec.get('endpoint', 'this endpoint')} takes one input image, "
+                             f"got {len(images)}")
+        args[spec.get("image_param", "image_urls")] = images[0] if spec.get("single_image") else images
     if spec.get("batch") and count > 1:
         args["num_images"] = count
     for k, v in overrides.items():  # null removes a key, as it does in model_defs
@@ -213,6 +219,36 @@ def plan(cfg: dict, base_dir: Path, *, models: list[str] | None = None, n: int |
         aspect = "auto"
     if aspect != "auto":
         _ratio(aspect)  # a bad aspect is an error before anything is sent
+    # an endpoint id (anything with a "/" that isn't a registry name) works as a model: a
+    # registry entry with that endpoint if there is one, else a spec read from its schema
+    names, derived, key, resolved = [], {}, None, {}
+    refs_given = list(models)
+    for m in models:
+        if m in reg or not endpoint.is_endpoint(m):
+            names.append(m)
+            continue
+        if m in resolved:  # listed twice: the duplicate check below reports it
+            names.append(resolved[m])
+            continue
+        if key is None:
+            key = fal.find_key([base_dir]) or ""  # only for the pricing API
+        name, entry = endpoint.resolve(m, mode, reg, key or None)
+        if entry is not None:
+            if name.lower() in {r.lower() for r in reg}:
+                raise ValueError(f"{m} and registry model {name!r} would share output file names; "
+                                 f"add {m} under model_defs with another name")
+            reg[name] = entry
+            derived[name] = {"from": m, **entry[mode]}
+        resolved[m] = name
+        names.append(name)
+    refs: dict[str, list[str]] = {}  # model name -> the endpoint ids given for it (params scopes)
+    for ref, name in zip(models, names):
+        if ref != name:
+            refs.setdefault(name, []).append(ref)
+    known_endpoints = {*(cfg.get("models") or []), *refs_given,
+                       *(s["endpoint"] for e in reg.values() for s in e.values()
+                         if isinstance(s, dict) and "endpoint" in s)}
+    models = names
     source_size = None
     if srcs and not srcs[0].startswith(("http://", "https://", "data:")):
         source_size = fal.image_size(Path(srcs[0]))
@@ -220,9 +256,11 @@ def plan(cfg: dict, base_dir: Path, *, models: list[str] | None = None, n: int |
     for scope, over in params.items():
         if not isinstance(over, dict):
             raise ValueError(f"params[{scope!r}] must be an object of request arguments")
-        if scope != "*" and scope not in reg:  # a typo would silently drop these params
-            raise ValueError(f"params[{scope!r}]: unknown model; use \"*\" or a model name "
-                             "(see `falg models`)")
+        # a typo would silently drop these params; an endpoint scope must be one the config
+        # lists (configs run with -m subsets), one given here, or a registry endpoint
+        if scope != "*" and scope not in reg and scope not in known_endpoints:
+            raise ValueError(f"params[{scope!r}]: unknown model; use \"*\", a model name "
+                             "(see `falg models`) or an endpoint id")
         if "prompt" in over:  # the recorded prompt (sidecars, gallery, dry-run) must be what is sent
             raise ValueError(f"params[{scope!r}] sets 'prompt'; use prompt/prompts/template/vars instead")
 
@@ -239,7 +277,8 @@ def plan(cfg: dict, base_dir: Path, *, models: list[str] | None = None, n: int |
                              "at most 64 characters); "
                              "it is used in output file names")
         if m not in reg:
-            raise ValueError(f"unknown model {m!r}; see `falg models` or add it under model_defs")
+            raise ValueError(f"unknown model {m!r}; use a name from `falg models`, a fal endpoint id "
+                             "(`falg search`), or add it under model_defs")
         if mode not in reg[m]:
             raise ValueError(f"model {m!r} has no {mode} endpoint")
         if "prompt" in reg[m][mode].get("params", {}):  # would replace the rendered prompt
@@ -251,7 +290,11 @@ def plan(cfg: dict, base_dir: Path, *, models: list[str] | None = None, n: int |
     for c in combos(cfg, only):
         for m in models:
             spec = reg[m][mode]
-            over = {**params.get("*", {}), **params.get(m, {})}
+            # params may be scoped by name, by the endpoint id given, or by the endpoint this
+            # mode calls (never the other mode's: edit-only args must not reach generation)
+            scopes = dict.fromkeys([*refs.get(m, ()), spec["endpoint"]])
+            over = {**params.get("*", {}), **params.get(m, {}),
+                    **{k: v for r in scopes for k, v in params.get(r, {}).items()}}
             if spec.get("batch"):  # endpoints cap num_images: split n into requests of <= max_batch
                 cap = spec.get("max_batch", DEFAULT_MAX_BATCH)
                 if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
@@ -276,8 +319,12 @@ def plan(cfg: dict, base_dir: Path, *, models: list[str] | None = None, n: int |
                     "label": c["label"], "vars": c["vars"], "model": m, "mode": mode,
                     "endpoint": spec["endpoint"], "index": index, "count": k,
                     # None = unknown: the cost check must not treat an unpriced model as free
-                    "price": spec["price"] * k if "price" in spec else None, "prompt": c["prompt"],
+                    "price": spec["price"] * k if "price" in spec else None,
+                    "price_note": spec.get("price_note"), "prompt": c["prompt"],
                     "unresolved": c["unresolved"], "sources": srcs, "args": args,
                 })
                 index += k
-    return jobs, {"mode": mode, "models": models, "n": n, "aspect": aspect}
+    meta = {"mode": mode, "models": models, "n": n, "aspect": aspect}
+    if derived:  # recorded in run.json: how each endpoint was called
+        meta["derived"] = derived
+    return jobs, meta

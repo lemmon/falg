@@ -13,8 +13,11 @@
 - **Never pick fal models from memory.** Models, versions and endpoints change monthly.
   Read `MODELS.md` and check its `Generated:` date. If it is older than 30 days, run
   `falg catalog` first; `falg models` also prints the snapshot's age.
-- The "Registry check" table in `MODELS.md` flags newer releases in each family. Before adding
-  a model, run `falg schema <endpoint>`, then edit `src/falg/models.json`.
+- `-m` takes any fal endpoint id, so a new model needs no registry entry to be used. Check what
+  falg read from its schema in the `--dry-run` output. `falg models --check` lists newer releases
+  in each registry model's family, live; the "Registry check" table in `MODELS.md` is the
+  snapshot version. Add a registry entry only for a short name, a default or tuned params:
+  run `falg schema <endpoint>`, then edit `src/falg/models.json`.
 - Prices in `models.json` are rough guesses (one USD figure per image), good enough to catch a
   run that costs 10x what you expected. Cost estimates are a secondary feature. Don't model
   per-megapixel, per-resolution or per-quality pricing, and don't treat small price differences

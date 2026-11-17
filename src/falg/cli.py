@@ -6,7 +6,7 @@ Commands:
   edit SRC "PROMPT"   edit an image (local file or URL) with edit models
   call ENDPOINT k=v   call ANY fal endpoint with raw arguments; downloads every file in the result
   auth [KEY]          save your fal API key globally (~/.config/falg/.env)
-  models              list the model registry
+  models              list the model registry (--check: newer releases on fal)
   catalog             refresh MODELS.md: dated list of recent fal models + registry check
   search QUERY        search fal's model catalog
   schema ENDPOINT     show an endpoint's input parameters
@@ -27,6 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__, fal
+from .endpoint import describe
 from .plan import VAR, load_registry, plan, slug
 from . import runner
 from .runner import check_background, execute, log, make_run_dir
@@ -101,8 +102,12 @@ def summarize(jobs: list[dict], meta: dict) -> tuple[float, list[str]]:
     log(f"[{meta['mode']}] {len(labels)} prompt(s) x {len(meta['models'])} model(s) x {meta['n']} = "
         f"{imgs} image(s), {len(jobs)} request(s), aspect {meta['aspect']}, estimated ~${cost:.2f}"
         + (f" plus unpriced {', '.join(unpriced)}" if unpriced else ""))
+    for name, spec in meta.get("derived", {}).items():
+        log(f"{name}: {spec['endpoint']}, read from its schema: {describe(spec)}")
     if unpriced:
-        log(f"warning: no price for {', '.join(unpriced)}; the estimate leaves them out")
+        notes = {j["model"]: j.get("price_note") for j in jobs}
+        log(f"warning: no price for {', '.join(unpriced)}; the estimate leaves them out"
+            + "".join(f"\n  {m}: {notes[m]}" for m in unpriced if notes.get(m)))
     bad = sorted({v for j in jobs for v in j["unresolved"]})
     if bad:
         log(f"warning: unresolved template variables: {', '.join('{' + b + '}' for b in bad)}")
@@ -267,6 +272,14 @@ def cmd_call(args) -> int:
 
 def cmd_models(args) -> int:
     reg = load_registry()
+    if args.json and args.check:
+        from .catalog import check_registry
+        print(json.dumps([{"model": name, "mode": mode, "endpoint": ep,
+                           "newer": [{"endpoint": x["endpoint_id"],
+                                      "released": (x["metadata"].get("date") or "")[:10],
+                                      "name": x["metadata"].get("display_name", "")} for x in newer]}
+                          for name, mode, ep, newer in check_registry(fal.find_key())], indent=2))
+        return 0
     if args.json:
         print(json.dumps(reg, indent=2))
         return 0
@@ -279,9 +292,23 @@ def cmd_models(args) -> int:
                 print(f"  {'*' if sp.get('default') else ' '} {m:24} {price}  "
                       f"{sp['endpoint']:44} {s.get('note', '') if mode == 'generate' else ''}")
         print()
-    print("Add or override models in ~/.config/falg/models.json or a config's \"model_defs\".")
-    from .catalog import staleness_note
-    print(staleness_note())
+    print("Any fal endpoint id works with -m too (e.g. -m vendor/model/text-to-image): falg reads")
+    print("its schema. Add short names or tune params in ~/.config/falg/models.json or \"model_defs\".")
+    if args.check:
+        from .catalog import check_registry
+        print("\nNewer releases in the same family, not in the registry (live from fal):")
+        found = False
+        for name, mode, ep, newer in check_registry(fal.find_key()):
+            if newer:
+                found = True
+                print(f"  {name} ({mode}, {ep}):")
+            for x in newer:
+                print(f"    {(x['metadata'].get('date') or '')[:10]}  {x['endpoint_id']:48} "
+                      f"{x['metadata'].get('display_name', '')}")
+        print("  Use any of them with -m <endpoint>." if found else "  nothing newer")
+    else:
+        from .catalog import staleness_note
+        print(staleness_note() + "; `falg models --check` asks fal for newer releases now")
     return 0
 
 
@@ -388,7 +415,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
     def common(p):
-        p.add_argument("-m", "--models", nargs="+", help="model names (see `falg models`)")
+        p.add_argument("-m", "--models", nargs="+",
+                       help="model names (`falg models`) or fal endpoint ids (`falg search`)")
         p.add_argument("-n", type=int, help="images per prompt per model")
         p.add_argument("-a", "--aspect", help="e.g. 1:1, 3:2, 2:3, 16:9 (edits default to auto)")
         p.add_argument("-o", "--out", help="parent output dir (default ./generations)")
@@ -440,6 +468,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("models", help="list the model registry")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--check", action="store_true",
+                   help="ask fal (live) for newer releases in each registry model's family")
     p.set_defaults(func=cmd_models)
 
     p = sub.add_parser("catalog", help="write a dated snapshot of recent fal models to MODELS.md")

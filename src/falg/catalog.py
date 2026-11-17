@@ -45,6 +45,45 @@ def family(name: str, spec: dict) -> str:
     return spec.get("family") or re.sub(r"[-.]?(v?\d.*)$", "", name).split("-vector")[0]
 
 
+def newer_in_family(name: str, entry: dict, mode: str, everything: dict[str, dict],
+                    limit: int = 4) -> tuple[str, list[dict]]:
+    """(release date of the registry endpoint, newer active catalog rows in its family)."""
+    ep = entry[mode]["endpoint"]
+    fam = family(name, entry)
+    r = everything.get(ep)
+    released = (r["metadata"].get("date") or "")[:10] if r else "not in catalog"
+    cat = r["metadata"].get("category") if r else None
+    newer = sorted(
+        (x for x in everything.values()
+         if fam in x["endpoint_id"] and x["endpoint_id"] != ep
+         and (cat is None or x["metadata"].get("category") == cat)
+         and (x["metadata"].get("date") or "")[:10] > (released if r else "")
+         and x["metadata"].get("status", "active") == "active"),
+        key=lambda x: x["metadata"].get("date") or "", reverse=True)[:limit]
+    return released, newer
+
+
+def check_registry(key: str | None) -> list[tuple[str, str, str, list[dict]]]:
+    """Live: (name, mode, endpoint, newer rows) for every registry model; one search per family."""
+    reg = load_registry()
+    everything: dict[str, dict] = {}
+    for fam in sorted({family(n, e) for n, e in reg.items()}):
+        for r in fal.list_models(key=key, query=fam):
+            everything[r["endpoint_id"]] = r
+    known = {sp["endpoint"] for e in reg.values() for sp in e.values()
+             if isinstance(sp, dict) and "endpoint" in sp}
+    out = []
+    for name, entry in reg.items():
+        for mode in ("generate", "edit"):
+            if isinstance(entry.get(mode), dict):
+                if entry[mode]["endpoint"] not in everything:  # every row would look newer
+                    continue
+                _, newer = newer_in_family(name, entry, mode, everything, limit=50)
+                newer = [x for x in newer if x["endpoint_id"] not in known][:4]  # known: not news
+                out.append((name, mode, entry[mode]["endpoint"], newer))
+    return out
+
+
 def _price(p: dict | None) -> str:
     if not p:
         return ""
@@ -103,22 +142,12 @@ def build(key: str | None, *, days: int, categories: list[str], with_prices: boo
         "|---|---|---|---|---|---|",
     ]
     for name, s in reg.items():
-        fam = family(name, s)
         for mode in ("generate", "edit"):
             sp = s.get(mode)
             if not sp:
                 continue
             ep = sp["endpoint"]
-            r = everything.get(ep)
-            released = (r["metadata"].get("date") or "")[:10] if r else "not in catalog"
-            cat = r["metadata"].get("category") if r else None
-            newer = sorted(
-                (x for x in everything.values()
-                 if fam in x["endpoint_id"] and x["endpoint_id"] != ep
-                 and (cat is None or x["metadata"].get("category") == cat)
-                 and (x["metadata"].get("date") or "")[:10] > (released if r else "")
-                 and x["metadata"].get("status", "active") == "active"),
-                key=lambda x: x["metadata"].get("date") or "", reverse=True)[:4]
+            released, newer = newer_in_family(name, s, mode, everything)
             newer_txt = ", ".join(f"`{x['endpoint_id']}` ({(x['metadata'].get('date') or '')[:10]})"
                                   for x in newer)
             out.append(f"| {name} | {mode} | `{ep}` | {released} | {_cell(_price(price.get(ep)))} "

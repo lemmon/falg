@@ -97,9 +97,11 @@ So a project can still use its own key.
 falg run job.json [--only axis=a,b] [--set var=text] [-m models] [-n 2] [-a 3:2] [--dry-run] [-y]
 falg gen "a prompt" [-m nano-banana-2.1 gpt-image-2.5] [-n 2] [-a 3:2] [-p seed:=7 quality=low]
 falg edit photo.png "make the cat smile" [-m nano-banana-2.1] [-i extra-ref.png]
+falg gen "a prompt" -m bytedance/seedream/v5.5/text-to-image   # any fal endpoint id works as a model
 falg call any/fal/endpoint prompt="..." num_images:=2 [--args body.json] [--file image_url=a.png]
 falg auth              # save the API key globally (see Install)
 falg models            # the registry: names, endpoints, price estimates (* = default)
+falg models --check    # ask fal now for newer releases in each registry model's family
 falg catalog           # refresh MODELS.md: dated list of recent models + upgrade check
 falg search "flux"     # fal's catalog: endpoint ids, category, release date
 falg schema google/nano-banana-2.1      # an endpoint's input parameters, types, defaults
@@ -116,7 +118,7 @@ Options shared by `run`, `gen` and `edit`:
 - The exit code is 0 only if every request succeeded. If any failed it is 1, and `--json` reports how many under `failed`.
 - `-o DIR` sets the parent output folder. The default is `generations/` next to the config, or in the current directory for `gen`.
 
-`call` passes values like `fal api` does: `k=v` sends a string and `k:=json` sends a number, bool, list or object, e.g. `image_size:='{"width":1024,"height":1024}'`. `--file KEY=PATH` sends a local file as a data URI; repeat it for several files. `call` sends no cost question because the endpoint may not be in the registry.
+`call` passes values like `fal api` does: `k=v` sends a string and `k:=json` sends a number, bool, list or object, e.g. `image_size:='{"width":1024,"height":1024}'`. `--file KEY=PATH` sends a local file as a data URI; repeat it for several files. `call` sends no cost question, since its arguments are raw. To use a new model with prompts, the cost check and the gallery, pass its endpoint id to `-m` instead.
 
 ## Output
 
@@ -210,6 +212,41 @@ Model names go stale fast, so check the file's date before choosing a model, and
 if it is over 30 days old. `falg models` prints how old the snapshot is. `AGENTS.md` (also
 linked as `CLAUDE.md`) tells AI assistants the same.
 
+## Models: endpoint ids or registry names
+
+`-m` and a config's `models` take a registry name (`flux-3`) or any fal endpoint id
+(`bytedance/seedream/v5.5/text-to-image`), so a model released this morning works without
+waiting for a registry update. For an endpoint id, falg reads the endpoint's input schema and
+fal's pricing API, and the dry run shows what it found:
+
+```
+seedream-v5.5: bytedance/seedream/v5.5/text-to-image, read from its schema: image_size up to 4.62 MP; num_images up to 6; output_format=png; no price
+```
+
+- **Name:** from the endpoint, without the vendor and the mode (`seedream-v5.5`). It goes into
+  file names and the gallery; the sidecars record the full endpoint.
+- **Size:** `aspect_ratio` if the endpoint takes one (an aspect it doesn't list is an error
+  before anything is sent). Otherwise `image_size {width, height}` at the pixel limit its
+  schema states, or ~1 MP without one. An endpoint with only fal's size presets gets
+  `square_hd`, `landscape_16_9` and the others, and only those aspects.
+- **Params:** `num_images` batching up to the schema's maximum (always sent, so an endpoint
+  whose default is above 1 can't bill extra images), `output_format: png` and
+  `resolution: 2K` when offered, like the registry entries.
+- **Edits:** with input images, a text-to-image id is swapped for the edit endpoint next to it
+  (`…/edit`, `…/edit-image`, `…/image-to-image`). You can also pass the edit endpoint itself.
+- **Price:** fal's price when it is per image. Per-megapixel prices and fal's generic `units`
+  leave the model unpriced (the dry run shows fal's figure): the cost question still comes
+  up, and `--max-cost` needs `-y`.
+- **Registry endpoints:** an endpoint id that is already in the registry uses that entry
+  (`google/nano-banana-2.1` is `nano-banana-2.1`), with its tuned params and price.
+
+`params` in a config can be scoped by endpoint id too. Everything falg read from a schema is
+saved under `derived` in `run.json`. `falg models --check` lists newer releases in each
+registry model's family, live from fal.
+
+The registry adds what a schema can't say: short names, the default model set, tuned params
+and checked prices.
+
 ## Model registry
 
 `src/falg/models.json` gives each model a `generate` and/or `edit` spec:
@@ -226,7 +263,8 @@ linked as `CLAUDE.md`) tells AI assistants the same.
   - `enum`: a size from `enum_map`, keyed by aspect: a preset name, or `{width, height}` for endpoints that accept only listed sizes. Other aspects are an error before anything is sent.
   - `none`: no size argument.
 
-To add a new model, check its inputs with `falg schema <endpoint>`. Then add it to `~/.config/falg/models.json` (merged over the built-ins), or to a config's `model_defs`:
+A new model doesn't need an entry to be used (see above). To give it a short name or tuned
+params, check its inputs with `falg schema <endpoint>`. Then add it to `~/.config/falg/models.json` (merged over the built-ins), or to a config's `model_defs`:
 
 ```json
 {

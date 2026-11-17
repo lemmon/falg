@@ -272,5 +272,180 @@ class TestPlan(unittest.TestCase):
                 self.assertFalse(any(j["unresolved"] for j in jobs))
 
 
+def _info(props, required=(), name="Input"):
+    """An input schema as fal.input_schema returns it."""
+    image_size = {"properties": {"width": {"type": "integer"}, "height": {"type": "integer"}}}
+    return {"name": name, "schema": {"properties": {"prompt": {"type": "string"}, **props},
+                                     "required": ["prompt", *required]},
+            "all": {"ImageSize": image_size}}
+
+
+SEEDREAM = {  # the shape of bytedance/seedream/v5.5/text-to-image
+    "image_size": {"anyOf": [{"$ref": "#/components/schemas/ImageSize"},
+                             {"enum": ["square_hd", "landscape_16_9", "auto_2K"], "type": "string"}],
+                   "description": "Total pixels must be between 921600 and 4624220, with aspect "
+                                  "ratio between 1/16 and 16."},
+    "output_format": {"enum": ["jpeg", "png"]},
+    "num_images": {"minimum": 1, "maximum": 6, "type": "integer"},
+}
+NANO = {  # the shape of google/nano-banana-2.1
+    "aspect_ratio": {"anyOf": [{"type": "string", "enum": ["auto", "16:9", "3:2", "1:1"]},
+                               {"type": "null"}]},
+    "resolution": {"enum": ["1K", "2K", "4K"]},
+    "num_images": {"maximum": 4, "minimum": 1, "type": "integer"},
+}
+URLS = {"image_urls": {"items": {"type": "string"}, "type": "array"}}
+
+
+def fake_schemas(table):
+    def input_schema(ep):
+        if ep not in table:
+            raise fal.FalError(f"HTTP 404 from openapi: {ep}")
+        return table[ep]
+    return input_schema
+
+
+class TestEndpoints(unittest.TestCase):
+    def setUp(self):
+        for p in (mock.patch.object(fal, "find_key", lambda dirs=(): "key"),
+                  mock.patch.object(fal, "prices", lambda eps, key: {}),
+                  mock.patch.object(fal, "input_schema",
+                                    side_effect=AssertionError("unexpected network call"))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def schemas(self, table):
+        p = mock.patch.object(fal, "input_schema", side_effect=fake_schemas(table))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_names_come_from_the_endpoint(self):
+        from falg.endpoint import derive_name
+        cases = {"bytedance/seedream/v5.5/text-to-image": "seedream-v5.5",
+                 "bytedance/seedream/v5.5/edit": "seedream-v5.5",
+                 "openai/gpt-image-2.6/flare/text-to-image": "gpt-image-2.6-flare",
+                 "ideogram/v4.5": "ideogram-v4.5",  # a version alone keeps the vendor
+                 "fal-ai/flux-pro/kontext": "flux-pro-kontext",  # fal-ai/<model>: no vendor to drop
+                 "fal-ai/bytedance/seedream/v4.5/text-to-image": "bytedance-seedream-v4.5"}
+        for ep, name in cases.items():
+            with self.subTest(ep=ep):
+                self.assertEqual(derive_name(ep, {}), name)
+        # a registry name is never reused for another endpoint
+        self.assertEqual(derive_name("acme/flux-3/text-to-image", {"flux-3": {}}), "acme-flux-3")
+
+    def test_specs_from_schemas(self):
+        from falg.endpoint import spec_from_schema
+        s = spec_from_schema("v/s", _info(SEEDREAM), "generate")
+        self.assertEqual((s["size"], s["pixels"], s["max_batch"]), ("px", 4624220, 6))
+        self.assertEqual(s["params"], {"output_format": "png", "num_images": 1})
+        wh = size_args(s, "16:9")["image_size"]
+        self.assertLessEqual(wh["width"] * wh["height"], 4624220)
+
+        s = spec_from_schema("v/n", _info(NANO), "generate")
+        self.assertEqual((s["size"], s["params"]), ("aspect", {"resolution": "2K", "num_images": 1}))
+        with self.assertRaisesRegex(ValueError, "not available"):  # before anything is sent
+            size_args(s, "21:9")
+
+        presets = {"image_size": {"enum": ["square_hd", "landscape_16_9", "auto"]}}
+        s = spec_from_schema("v/p", _info({**presets, **URLS}), "edit")
+        self.assertEqual(s["enum_map"], {"1:1": "square_hd", "16:9": "landscape_16_9", "auto": "auto"})
+        self.assertEqual(size_args(s, "auto"), {"image_size": "auto"})
+        from falg.endpoint import _max_pixels
+        self.assertIsNone(_max_pixels("Image size in pixels, each side between 256 and 1440."))
+        self.assertIsNone(_max_pixels("Total megapixels must be between 1 and 4."))
+
+        one = {"image_url": {"type": "string"}}
+        s = spec_from_schema("v/one", _info(one, ["image_url"]), "edit")
+        args = build_args(s, "p", 1, None, ["https://x/a.png"], {})
+        self.assertEqual(args["image_url"], "https://x/a.png")  # a string, not a list
+        with self.assertRaisesRegex(ValueError, "one input image"):
+            build_args(s, "p", 1, None, ["https://x/a.png", "https://x/b.png"], {})
+        with self.assertRaisesRegex(ValueError, "needs input images"):
+            spec_from_schema("v/one", _info(one, ["image_url"]), "generate")
+        with self.assertRaisesRegex(ValueError, "takes no input images"):
+            spec_from_schema("v/s", _info(SEEDREAM), "edit")
+
+    def test_an_endpoint_works_as_a_model(self):
+        ep = "bytedance/seedream/v5.5/text-to-image"
+        self.schemas({ep: _info(SEEDREAM)})
+        with mock.patch.object(fal, "prices", lambda eps, key: {
+                ep: {"endpoint_id": ep, "unit_price": 0.03, "unit": "images"}}):
+            jobs, meta = plan({"prompt": "x", "models": [ep], "n": 8, "aspect": "16:9",
+                               "params": {ep: {"seed": 3}}}, HERE)
+        self.assertEqual({j["model"] for j in jobs}, {"seedream-v5.5"})
+        self.assertEqual([j["count"] for j in jobs], [6, 2])
+        self.assertEqual((jobs[0]["endpoint"], jobs[0]["args"]["seed"]), (ep, 3))
+        self.assertAlmostEqual(sum(j["price"] for j in jobs), 8 * 0.03)
+        self.assertEqual(meta["models"], ["seedream-v5.5"])
+        self.assertEqual(meta["derived"]["seedream-v5.5"]["from"], ep)
+        jobs, _ = plan({"prompt": "x", "models": [ep]}, HERE)
+        self.assertEqual(jobs[0]["args"]["num_images"], 1)  # sent even for one image
+
+    def test_generic_units_leave_the_price_unknown(self):
+        ep = "v/m/text-to-image"
+        self.schemas({ep: _info(SEEDREAM)})
+        with mock.patch.object(fal, "prices", lambda eps, key: {
+                ep: {"endpoint_id": ep, "unit_price": 0.03, "unit": "units"}}):
+            jobs, _ = plan({"prompt": "x", "models": [ep]}, HERE)
+        self.assertIsNone(jobs[0]["price"])
+        self.assertIn("$0.03 / units", jobs[0]["price_note"])
+        with mock.patch.object(fal, "prices", lambda eps, key: {
+                ep: {"endpoint_id": ep, "unit_price": 0.01, "unit": "megapixels"}}):
+            jobs, _ = plan({"prompt": "x", "models": [ep]}, HERE)
+        self.assertIsNone(jobs[0]["price"])  # no per-megapixel modelling (AGENTS.md)
+
+    def test_edits_use_the_edit_endpoint_next_to_it(self):
+        t2i = "v/m/text-to-image"
+        self.schemas({t2i: _info(SEEDREAM), "v/m/edit-image": _info({**SEEDREAM, **URLS})})
+        jobs, meta = plan({"prompt": "x", "models": [t2i], "images": ["https://x/a.png"]}, HERE)
+        self.assertEqual((meta["mode"], jobs[0]["endpoint"]), ("edit", "v/m/edit-image"))
+        self.assertEqual(jobs[0]["args"]["image_urls"], ["https://x/a.png"])
+        self.assertNotIn("image_size", jobs[0]["args"])  # aspect auto + a URL: the endpoint decides
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            plan({"prompt": "x", "models": [t2i, t2i], "images": ["https://x/a.png"]}, HERE)
+        self.schemas({t2i: _info(SEEDREAM)})
+        with self.assertRaisesRegex(ValueError, "no edit endpoint was found"):
+            plan({"prompt": "x", "models": [t2i], "images": ["https://x/a.png"]}, HERE)
+
+    def test_edit_candidates_follow_catalogued_shapes(self):
+        from falg.endpoint import edit_candidates
+        self.assertIn("ideogram/v4/image-to-image", edit_candidates("ideogram/v4"))
+        self.assertIn("blackforestlabs/flux-3/klein/edit-image/lora",
+                      edit_candidates("blackforestlabs/flux-3/klein/text-to-image/lora"))
+        self.assertEqual(edit_candidates("v/m/edit"), [])
+
+    def test_registry_endpoints_use_the_registry_entry(self):
+        jobs, meta = plan({"prompt": "x", "models": ["google/nano-banana-2.1"],
+                           "images": ["https://x/a.png"]}, HERE)  # no schema read (no network)
+        self.assertEqual((jobs[0]["model"], jobs[0]["endpoint"]),
+                         ("nano-banana-2.1", "google/nano-banana-2.1/edit"))
+        self.assertNotIn("derived", meta)
+        scoped = {"blackforestlabs/flux-3/text-to-image": {"seed": 5},  # endpoint scopes,
+                  "blackforestlabs/flux-3/edit-image": {"seed": 6}}     # registry name
+        jobs, _ = plan({"prompt": "x", "models": ["flux-3"], "params": scoped}, HERE)
+        self.assertEqual(jobs[0]["args"]["seed"], 5)  # only this mode's endpoint
+        jobs, _ = plan({"prompt": "x", "models": ["flux-3"], "params": scoped,
+                        "images": ["https://x/a.png"]}, HERE)
+        self.assertEqual(jobs[0]["args"]["seed"], 6)
+        with self.assertRaisesRegex(ValueError, "unknown model"):  # a typo in an endpoint scope
+            plan({"prompt": "x", "models": ["flux-3"],
+                  "params": {"blackforestlabs/flux-3/text-to-imag": {"seed": 5}}}, HERE)
+        # an edit endpoint never silently stands in for generation: its own schema decides
+        self.schemas({"google/nano-banana-2.1/edit": _info({**NANO, **URLS}, ["image_urls"])})
+        with self.assertRaisesRegex(ValueError, "needs input images"):
+            plan({"prompt": "x", "models": ["google/nano-banana-2.1/edit"]}, HERE)
+        with self.assertRaises(ValueError):  # the same model twice
+            plan({"prompt": "x", "models": ["flux-3", "blackforestlabs/flux-3/text-to-image"]}, HERE)
+
+    def test_cheap_checks_run_before_any_schema_is_read(self):
+        with self.assertRaisesRegex(ValueError, "aspect"):
+            plan({"prompt": "x", "models": ["v/m"]}, HERE, aspect="x:2")
+
+    def test_unknown_endpoint_is_a_value_error(self):
+        self.schemas({})
+        with self.assertRaisesRegex(ValueError, "falg search"):
+            plan({"prompt": "x", "models": ["nobody/nothing"]}, HERE)
+
+
 if __name__ == "__main__":
     unittest.main()

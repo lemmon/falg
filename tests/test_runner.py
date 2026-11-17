@@ -411,6 +411,20 @@ class TestCli(unittest.TestCase):
         self.assertAlmostEqual(body["estimated_cost"], 2 * spec["price"])
         self.assertEqual(body["example_request"]["endpoint"], spec["endpoint"])
 
+    def test_dry_run_with_an_endpoint_reports_what_its_schema_gave(self):
+        ep = "acme/painter/v2/text-to-image"
+        info = {"name": "In", "all": {}, "schema": {"properties": {
+            "prompt": {"type": "string"}, "aspect_ratio": {"enum": ["1:1", "16:9"]},
+            "num_images": {"maximum": 2, "type": "integer"}}}}
+        with mock.patch.object(fal, "input_schema", lambda e: info), \
+                mock.patch.object(fal, "find_key", lambda dirs=(): None):
+            code, out, err = self.main("gen", "a fox", "-m", ep, "-a", "16:9", "--dry-run", "--json")
+        body = json.loads(out)
+        self.assertEqual((code, body["models"], body["unpriced_models"]), (0, ["painter-v2"], ["painter-v2"]))
+        self.assertEqual(body["example_request"]["aspect_ratio"], "16:9")
+        self.assertIn("painter-v2: acme/painter/v2/text-to-image, read from its schema", err)
+        self.assertIn("no FAL_KEY for the pricing API", err)
+
     def test_max_cost_refuses_models_without_a_price(self):
         with tempfile.TemporaryDirectory() as d, \
                 mock.patch.object(fal, "find_key", lambda dirs=(): "key"), \
