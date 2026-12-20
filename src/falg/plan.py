@@ -39,11 +39,12 @@ def strip_notes(x):
     return x
 
 
-def load_registry(extra: dict | None = None) -> dict:
+def load_registry(extra: dict | None = None, *, user_file: bool = True) -> dict:
+    """The shipped registry, merged with ~/.config/falg/models.json (unless user_file=False) and extra."""
     reg = json.loads(resources.files("falg").joinpath("models.json").read_text(encoding="utf-8"))
     reg = strip_notes(reg)
     user = fal.CONFIG_DIR / "models.json"
-    if user.is_file():
+    if user_file and user.is_file():
         reg = _deep_merge(reg, strip_notes(json.loads(user.read_text(encoding="utf-8"))))
     if extra:
         reg = _deep_merge(reg, strip_notes(extra))

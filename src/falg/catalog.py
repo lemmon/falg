@@ -108,7 +108,7 @@ def build(key: str | None, *, days: int, categories: list[str], with_prices: boo
              and r["metadata"].get("status", "active") == "active"),
             key=lambda r: r["metadata"].get("date") or "", reverse=True)
 
-    reg = load_registry()
+    reg = load_registry(user_file=False)  # MODELS.md is shared: leave out a user's local entries
     reg_endpoints = {sp["endpoint"] for s in reg.values() for k, sp in s.items() if isinstance(sp, dict)
                      and "endpoint" in sp}
     price = {}
