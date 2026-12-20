@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "falg"
-version = "0.1.0"
+version = "0.2.0"
 description = "Generate and edit images on fal.ai from JSON job configs: prompt x model grids, sidecar JSON per output, comparison gallery"
 readme = "README.md"
 requires-python = ">=3.10"
