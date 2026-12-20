@@ -13,7 +13,7 @@ open examples/generations/*-styles/index.html                # compare the resul
 
 ![The gallery from one run: a capybara in three styles (rows) from four models (columns)](https://raw.githubusercontent.com/lemmon/falg/main/docs/gallery.jpg)
 
-*The gallery from one run: three styles (rows) × four models (columns), 12 images.*
+_The gallery from one run: three styles (rows) × four models (columns), 12 images._
 
 > **Unofficial.** falg is a community tool, not affiliated with or endorsed by fal.ai. It
 > uses fal's public queue API with your own API key; generations are billed to your fal account.
@@ -28,7 +28,7 @@ or AI agents can drive it without prompts. `cutout` is the only print-specific p
 
 ![Demo print files: five capybaras for light shirts and four road trip scenes for dark shirts](https://raw.githubusercontent.com/lemmon/falg/main/docs/prints.jpg)
 
-*Demo print files from that project, generated with `falg run` and prepared with `falg cutout`.*
+_Demo print files from that project, generated with `falg run` and prepared with `falg cutout`._
 
 ## Similar projects
 
@@ -78,9 +78,15 @@ ln -sf "$PWD/.venv/bin/falg" ~/.local/bin/falg    # optional: put the command on
 falg auth            # asks for the key with hidden input; keeps it out of shell history
 falg auth fal_xxx    # or pass it directly (it lands in shell history)
 pbpaste | falg auth -   # or from stdin / the clipboard
-falg auth --status   # which key is active here, and from where (masked)
+falg auth --status   # which key is active here, from where (masked), and whether fal accepts it
 falg auth --remove
 ```
+
+falg checks a key with fal before saving it, and `--status` checks the active one. The check is
+free: it asks for the status of a request that doesn't exist, so nothing is submitted or billed.
+`--status` exits 1 when fal rejects the key, so scripts can test it; `--offline` skips the check.
+When a key is already saved, `falg auth` asks before replacing it. A key passed as an argument or
+on stdin, or `--force`, replaces it without asking.
 
 The key is stored in `~/.config/falg/.env` with mode 600. falg uses the first key it finds:
 
@@ -295,7 +301,7 @@ This removes a plain **white** background (art drawn on white) or a **black** on
 
 ![A plain threshold leaves a light rim around every line; falg cutout does not](https://raw.githubusercontent.com/lemmon/falg/main/docs/cutout.jpg)
 
-*2× zoom on a dark background. Left: keeping every pixel darker than 235 leaves a light rim around each line and grey speckle. Right: `falg cutout`.*
+_2× zoom on a dark background. Left: keeping every pixel darker than 235 leaves a light rim around each line and grey speckle. Right: `falg cutout`._
 
 Run `falg cutout -h` for the full explanation and tuning flags (`--low`, `--high`, `--soft`, `--min-speck`).
 

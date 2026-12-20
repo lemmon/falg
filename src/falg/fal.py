@@ -21,22 +21,33 @@ CONFIG_DIR = Path(os.environ.get("FALG_HOME", Path.home() / ".config" / "falg"))
 UA = {"User-Agent": f"falg/{__version__}"}
 
 
+def _key_in(env: Path) -> str | None:
+    if env.is_file():
+        for line in env.read_text(encoding="utf-8").splitlines():
+            name, _, value = line.strip().partition("=")
+            if name.strip().removeprefix("export ").strip() == "FAL_KEY" and value.strip():
+                return value.strip().strip("'\"")
+    return None
+
+
 def find_key_source(extra_dirs: Iterable[Path] = ()) -> tuple[str | None, str | None]:
     """(key, where it came from): FAL_KEY env var, else a `.env` in cwd, extra_dirs, ~/.config/falg."""
     if os.environ.get("FAL_KEY"):
         return os.environ["FAL_KEY"], "FAL_KEY environment variable"
     for d in [Path.cwd(), *extra_dirs, CONFIG_DIR]:
-        env = Path(d) / ".env"
-        if env.is_file():
-            for line in env.read_text(encoding="utf-8").splitlines():
-                name, _, value = line.strip().partition("=")
-                if name.strip().removeprefix("export ").strip() == "FAL_KEY" and value.strip():
-                    return value.strip().strip("'\""), str(env)
+        key = _key_in(Path(d) / ".env")
+        if key:
+            return key, str(Path(d) / ".env")
     return None, None
 
 
 def find_key(extra_dirs: Iterable[Path] = ()) -> str | None:
     return find_key_source(extra_dirs)[0]
+
+
+def saved_key() -> str | None:
+    """The global key in ~/.config/falg/.env (the one `falg auth` writes)."""
+    return _key_in(CONFIG_DIR / ".env")
 
 
 def save_key(key: str | None) -> Path:
@@ -94,7 +105,7 @@ def http_json(url: str, key: str | None = None, payload: dict | None = None,
                 wait = e.headers.get("Retry-After") if e.code == 429 else None
                 pause(min(float(wait), 60) if wait and wait.isdigit() else 3 * (attempt + 1))
                 continue
-            raise FalError(f"HTTP {e.code} from {url}: {body}") from None
+            raise FalError(f"HTTP {e.code} from {url}: {body}", status=e.code, body=body) from None
         except NETWORK_ERRORS as e:
             # URLError, timeouts, and errors while reading the body (connection reset,
             # RemoteDisconnected, IncompleteRead, SSL), which urllib does not wrap
@@ -120,11 +131,61 @@ def reset_submitted() -> None:
 
 
 class FalError(RuntimeError):
-    pass
+    """status and body are set when fal answered with an HTTP error; None means no answer."""
+
+    def __init__(self, message: str, *, status: int | None = None, body: str = ""):
+        super().__init__(message)
+        self.status, self.body = status, body
 
 
 class Cancelled(FalError):
     pass
+
+
+# a status lookup for a request that doesn't exist: fal answers 404 to a valid key and 401 (with
+# the reason) to a bad one, so it checks a key without submitting, or paying for, anything
+KEY_CHECK_URL = f"{QUEUE_BASE}/fal-ai/flux/requests/00000000-0000-0000-0000-000000000000/status"
+
+
+def error_detail(body: str) -> str:
+    """fal's `detail` message from an error body, else the body itself."""
+    try:
+        detail = json.loads(body).get("detail")
+    except (ValueError, AttributeError):
+        return body.strip()[:200]
+    return detail if isinstance(detail, str) else json.dumps(detail)[:200]
+
+
+def check_key(key: str) -> str | None:
+    """None if fal accepts the key, else fal's reason (e.g. "credential has been revoked").
+    Free (see KEY_CHECK_URL). Raises FalError when fal can't be reached."""
+    try:
+        http_json(KEY_CHECK_URL, key, timeout=15, retries=1)
+    except FalError as e:
+        if e.status in (401, 403):
+            return error_detail(e.body) or f"HTTP {e.status}"
+        if e.status != 404:
+            raise
+    return None
+
+
+def _submit_error(e: FalError, key: str) -> FalError:
+    """Name a rejected key as the cause. fal answers a bad key with 401, but it may close the
+    connection while a large body (an image sent as a data URI) is still uploading; urllib then
+    reports only a broken pipe or a reset. So when the connection broke, ask fal about the key."""
+    if e.status == 401:
+        reason = error_detail(e.body) or "HTTP 401"
+    elif e.status is None and not isinstance(e, Cancelled):
+        try:
+            reason = check_key(key)
+        except FalError:  # fal is unreachable: the original error says enough
+            reason = None
+    else:
+        reason = None
+    if not reason:
+        return e
+    return FalError(f"fal rejected the API key: {reason} (check it with `falg auth --status`)",
+                    status=401, body=e.body)
 
 
 def run(endpoint: str, args: dict, key: str, *, poll: float = 2.0, max_wait: int = 900,
@@ -139,8 +200,11 @@ def run(endpoint: str, args: dict, key: str, *, poll: float = 2.0, max_wait: int
     (a submitted job keeps running on fal and is still billed)."""
     if cancel is not None and cancel.is_set():
         raise Cancelled("cancelled before submission")
-    # callers that pass both set no_submit whenever they set cancel
-    sub = http_json(f"{QUEUE_BASE}/{endpoint}", key, args, abort=no_submit or cancel)
+    try:
+        # callers that pass both set no_submit whenever they set cancel
+        sub = http_json(f"{QUEUE_BASE}/{endpoint}", key, args, abort=no_submit or cancel)
+    except FalError as e:
+        raise _submit_error(e, key) from None
     global _submitted
     with _submitted_lock:
         _submitted += 1

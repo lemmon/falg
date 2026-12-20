@@ -279,6 +279,10 @@ class FakeResponse:
         return self.body
 
 
+def http_error(code, body=b""):
+    return urllib.error.HTTPError("https://q", code, "x", {}, io.BytesIO(body))
+
+
 class TestNetworkRetries(unittest.TestCase):
     def setUp(self):
         p = mock.patch.object(fal.time, "sleep")
@@ -341,6 +345,34 @@ class TestNetworkRetries(unittest.TestCase):
             fal.http_json("https://q/submit", payload={"prompt": "x"})
         self.assertEqual(calls, ["POST"])
 
+    def test_key_check_reads_fals_answer(self):
+        for resp, want in ((http_error(404, b'{"status":"NOT_FOUND"}'), None),
+                           (http_error(401, b'{"detail":"credential has been revoked"}'),
+                            "credential has been revoked")):
+            calls, patch = self.urlopen(resp)
+            with patch:
+                self.assertEqual(fal.check_key("k"), want)
+            self.assertEqual(calls, ["GET"])
+        offline = urllib.error.URLError("offline")
+        calls, patch = self.urlopen(offline, offline)
+        with patch, self.assertRaises(fal.FalError):
+            fal.check_key("k")
+
+    def test_rejected_key_is_named_even_when_fal_drops_the_upload(self):
+        dropped = urllib.error.URLError(BrokenPipeError(32, "Broken pipe"))
+        revoked = b'{"detail":"credential has been revoked"}'
+        for responses, calls_want in (((http_error(401, revoked),), ["POST"]),
+                                      ((dropped, http_error(401, revoked)), ["POST", "GET"])):
+            calls, patch = self.urlopen(*responses)
+            with patch, self.assertRaises(fal.FalError) as ctx:
+                fal.run("v/ep", {"image_url": "data:image/png;base64,AAAA"}, "k")
+            self.assertIn("rejected the API key: credential has been revoked", str(ctx.exception))
+            self.assertEqual(calls, calls_want)
+        calls, patch = self.urlopen(dropped, http_error(404))  # the key is fine: keep the real error
+        with patch, self.assertRaises(fal.FalError) as ctx:
+            fal.run("v/ep", {}, "k")
+        self.assertIn("Broken pipe", str(ctx.exception))
+
     def test_download_retries(self):
         with tempfile.TemporaryDirectory() as d:
             calls, patch = self.urlopen(ConnectionResetError("reset"), FakeResponse(b"img"))
@@ -381,6 +413,55 @@ class TestCli(unittest.TestCase):
             code, _, err = self.main("auth")  # Ctrl+C at the hidden key prompt
         self.assertEqual(code, 130)
         self.assertNotIn("keep running", err)
+
+    def auth(self, *argv, stdin="", reason=None, getpass_key=None):
+        """`falg auth` against the temporary config dir; fal's verdict on every key is `reason`."""
+        tty = io.StringIO(stdin)
+        tty.isatty = lambda: True
+        checked = []
+
+        def check_key(key):
+            checked.append(key)
+            return reason
+        with mock.patch.object(fal, "check_key", check_key), mock.patch("sys.stdin", tty), \
+                mock.patch.object(fal, "find_key_source",  # never the developer's own key
+                                  lambda dirs=(): (fal.saved_key(), "the global .env")), \
+                mock.patch("getpass.getpass", lambda prompt: getpass_key):
+            return (*self.main("auth", *argv), checked)
+
+    def test_auth_status_says_whether_fal_accepts_the_key(self):
+        fal.save_key("old-key-0123456789")
+        self.addCleanup(fal.save_key, None)
+        code, out, _, _ = self.auth("--status")
+        self.assertEqual(code, 0)
+        self.assertIn("(fal accepts it)", out)
+        code, out, _, _ = self.auth("--status", reason="credential has been revoked")
+        self.assertEqual(code, 1)
+        self.assertIn("(fal rejects it: credential has been revoked)", out)
+        code, out, _, checked = self.auth("--status", "--offline", reason="never asked")
+        self.assertEqual((code, checked), (0, []))
+        self.assertTrue(out.rstrip().endswith("from the global .env"), out)
+
+    def test_auth_does_not_save_a_key_fal_rejects(self):
+        with self.assertRaises(SystemExit) as ctx:
+            self.auth("bad-key-0123456789", reason="invalid key credentials")
+        self.assertIn("Not saved: fal rejects it: invalid key credentials", str(ctx.exception.code))
+        self.assertIsNone(fal.saved_key())
+
+    def test_auth_asks_before_replacing_a_saved_key(self):
+        fal.save_key("old-key-0123456789")
+        self.addCleanup(fal.save_key, None)
+        code, out, _, _ = self.auth(stdin="n\n", getpass_key="new-key-0123456789")
+        self.assertIn("A key is already saved: old-…6789 (fal accepts it)", out)
+        self.assertEqual((code, fal.saved_key()), (0, "old-key-0123456789"))
+        code, _, _, checked = self.auth(stdin="y\n", getpass_key="new-key-0123456789")
+        self.assertEqual((code, fal.saved_key()), (0, "new-key-0123456789"))
+        self.assertEqual(checked, ["old-key-0123456789", "new-key-0123456789"])  # each key asked once
+        # a key on the command line (scripts) and --force replace without asking
+        self.auth("cli-key-0123456789")
+        self.assertEqual(fal.saved_key(), "cli-key-0123456789")
+        self.auth("--force", getpass_key="forced-key-0123456789")
+        self.assertEqual(fal.saved_key(), "forced-key-0123456789")
 
     def test_second_interrupt_exits_without_waiting_for_workers(self):
         def stop_waiting(*a, **kw):  # what the runner does on a second Ctrl+C

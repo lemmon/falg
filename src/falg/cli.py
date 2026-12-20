@@ -363,15 +363,40 @@ def cmd_schema(args) -> int:
 
 
 def cmd_auth(args) -> int:
+    verdicts: dict[str, tuple[bool | None, str]] = {}
+
+    def verdict(key: str) -> tuple[bool | None, str] | None:
+        """(True, note) if fal accepts the key, (False, reason) if it rejects it, (None, why) if
+        fal can't be reached; None with --offline. Asked once per key."""
+        if args.offline:
+            return None
+        if key not in verdicts:
+            try:
+                reason = fal.check_key(key)
+                verdicts[key] = (True, "fal accepts it") if reason is None else (False, f"fal rejects it: {reason}")
+            except fal.FalError as e:
+                verdicts[key] = (None, f"couldn't reach fal to check it: {e}")
+        return verdicts[key]
+
+    def noted(key: str) -> str:
+        v = verdict(key)
+        return f" ({v[1]})" if v else ""
+
     if args.remove:
         env = fal.save_key(None)
         print(f"Removed FAL_KEY from {env}")
-    elif args.status:
-        pass
-    else:
+    elif not args.status:
+        interactive = args.key is None and sys.stdin.isatty()
+        old = fal.saved_key()
+        if old and interactive and not args.force:  # `falg auth KEY` and `-` overwrite, for scripts
+            print(f"A key is already saved: {fal.mask(old)}{noted(old)}")
+            print("Replace it? [y/N] ", end="", file=sys.stderr, flush=True)
+            if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+                print("Kept the saved key.")
+                return 0
         key = args.key
         if key in (None, "-"):
-            if key is None and sys.stdin.isatty():
+            if interactive:
                 import getpass
                 key = getpass.getpass("fal API key (input hidden): ")
             else:
@@ -379,18 +404,22 @@ def cmd_auth(args) -> int:
         key = (key or "").strip().strip("'\"")
         if not key:
             raise SystemExit("no key given")
+        v = verdict(key)
+        if v and v[0] is False:
+            raise SystemExit(f"Not saved: {v[1]} (--offline saves a key without asking fal)")
         env = fal.save_key(key)
         print(f"Saved {fal.mask(key)} to {env} (readable only by you)")
     key, source = fal.find_key_source()
-    if key:
-        print(f"Active key here: {fal.mask(key)} from {source}")
-        global_env = fal.CONFIG_DIR / ".env"
-        if source != str(global_env) and global_env.is_file() and "FAL_KEY=" in global_env.read_text(encoding="utf-8"):
-            log("note: this overrides the global key in ~/.config/falg/.env "
-                "(env var and ./.env take precedence)")
-    else:
+    if not key:
         print("No key found. Run `falg auth` to save one.")
-    return 0
+        return 0
+    print(f"Active key here: {fal.mask(key)} from {source}{noted(key)}")
+    global_env = fal.CONFIG_DIR / ".env"
+    if source != str(global_env) and fal.saved_key():
+        log("note: this overrides the global key in ~/.config/falg/.env "
+            "(env var and ./.env take precedence)")
+    v = verdict(key)
+    return 1 if v and v[0] is False else 0
 
 
 def cmd_cutout(args) -> int:
@@ -460,10 +489,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("auth", help="save your fal API key (~/.config/falg/.env)",
                        description="Save the fal API key for all projects. Without KEY it asks "
                        "with hidden input (keeps the key out of shell history); '-' reads stdin. "
-                       "Lookup order: FAL_KEY env var, ./.env, the config's dir, ~/.config/falg/.env.")
+                       "Lookup order: FAL_KEY env var, ./.env, the config's dir, ~/.config/falg/.env. "
+                       "Keys are checked with fal before saving and in --status (free: nothing "
+                       "is submitted); --status exits 1 when fal rejects the active key.")
     p.add_argument("key", nargs="?", help="the key (prefer omitting it: you'll be asked, hidden)")
-    p.add_argument("--status", action="store_true", help="show which key is active and where from")
+    p.add_argument("--status", action="store_true",
+                   help="show which key is active, where from, and whether fal accepts it")
     p.add_argument("--remove", action="store_true", help="delete the saved global key")
+    p.add_argument("--force", action="store_true", help="replace a saved key without asking")
+    p.add_argument("--offline", action="store_true", help="don't ask fal whether the key works")
     p.set_defaults(func=cmd_auth)
 
     p = sub.add_parser("models", help="list the model registry")
